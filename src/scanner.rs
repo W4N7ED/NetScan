@@ -135,7 +135,7 @@ pub fn fmt_thousands(n: u64) -> String {
     out
 }
 
-fn parse_ip(s: &str) -> Result<Ipv4Addr, String> {
+pub fn parse_ip(s: &str) -> Result<Ipv4Addr, String> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.len() != 4 || parts.iter().any(|p| p.is_empty()) {
         return Err(format!("Adresse incomplète : « {s} »"));
@@ -315,15 +315,18 @@ pub fn local_networks() -> Vec<LocalNet> {
         })
         .unwrap_or_default();
 
+    nets.sort_by_key(|n| (is_virtual(&n.name), n.prefix() < 16));
+    nets
+}
+
+/// Carte virtuelle (Hyper-V, WSL, VPN…), d'après son nom ou sa description.
+pub fn is_virtual(name: &str) -> bool {
     const VIRTUAL: &[&str] = &[
         "vethernet", "virtual", "vmware", "vbox", "hyper-v", "wsl", "tailscale",
         "zerotier", "docker", "loopback", "npcap", "vpn",
     ];
-    nets.sort_by_key(|n| {
-        let l = n.name.to_lowercase();
-        (VIRTUAL.iter().any(|k| l.contains(k)), n.prefix() < 16)
-    });
-    nets
+    let l = name.to_lowercase();
+    VIRTUAL.iter().any(|k| l.contains(k))
 }
 
 // ---------------------------------------------------------------------------

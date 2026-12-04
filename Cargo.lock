@@ -2135,6 +2135,7 @@ dependencies = [
  "oui-data",
  "rfd",
  "serde",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 

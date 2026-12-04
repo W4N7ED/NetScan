@@ -7,6 +7,7 @@ mod demo;
 mod history;
 mod icon;
 mod icons;
+mod netcfg;
 mod scanner;
 mod theme;
 mod widgets;

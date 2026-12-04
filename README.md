@@ -1,6 +1,6 @@
 # NetScan — Scanner réseau IP (Rust)
 
-Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun runtime à installer, aucun droit administrateur requis).
+Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun runtime à installer, aucun droit administrateur requis pour scanner).
 
 ![NetScan : résultats d'un scan, avec les appareils nouveaux et disparus](docs/screenshot.png)
 
@@ -12,6 +12,8 @@ Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun r
 |---|---|
 | **Plages IP** | `192.168.1.0-254`, `192.168.1.1-192.168.1.50`, `192.168.1.0/24`, IP seule, ou plusieurs séparées par des virgules (max. 65 536 adresses) |
 | **Réseaux détectés** | liste des interfaces locales → remplit la plage en un clic |
+| **Autre sous-réseau** | si la plage est hors des réseaux du PC (ex. appareil en `192.168.0.x`, PC en `192.168.1.x`), une **IP temporaire** (`192.168.0.253/24`) peut être ajoutée à la carte le temps du scan, puis retirée automatiquement ; elle n'est pas enregistrée (un redémarrage l'efface aussi) |
+| **Cartes réseau** | onglet dédié : configuration de chaque carte (IP, masque, passerelle, DNS, MAC, IPv6), passage en **IP fixe** ou retour en **DHCP**, **IPv6** activé / désactivé. Windows demande une confirmation (droits administrateur) à chaque modification ; l'app elle-même tourne sans droits |
 | **Détection** | ping ICMP, **ARP** (trouve les PC Windows qui bloquent le ping sur le même segment), **TCP** (un port ouvert suffit) |
 | **Infos par hôte** | nom (DNS inverse, puis NetBIOS), adresse MAC, **fabricant** (registre IEEE embarqué), latence, ports TCP ouverts |
 | **Suivi entre deux scans** | le dernier scan est rechargé au lancement ; au scan suivant, les appareils **nouveaux** et **disparus** sont signalés (taper `nouveau` ou `disparu` dans le filtre pour les isoler) |
@@ -62,7 +64,9 @@ haut-gauche de la fenêtre ; la première ligne du tableau est centrée sur y = 
 ## Structure
 
 - `src/scanner.rs` — moteur : analyse des plages, ping (API Windows `IcmpSendEcho`), ARP (`SendARP`), DNS/NetBIOS, ports TCP, pool de threads
-- `src/app.rs` — fenêtre principale : panneau de paramètres, statistiques, tableau, détails, menu contextuel, barre d'état, boutons de fenêtre
+- `src/app.rs` — fenêtre principale : onglets, panneau de paramètres, statistiques, tableau, détails, menu contextuel, barre d'état, boutons de fenêtre
+- `src/app/cards.rs` — page « Cartes réseau » : liste des cartes, formulaire IP fixe / DHCP / IPv6
+- `src/netcfg.rs` — lecture des cartes (`GetAdaptersAddresses`), modifications via `netsh` en administrateur (confirmation Windows), IP temporaire
 - `src/history.rs` — dernier scan enregistré sur disque, comparaison nouveaux / disparus
 - `src/win.rs` — thème de Windows, présence d'un écran (restauration de la fenêtre)
 - `src/widgets.rs` — composants du design (boutons, champs, interrupteurs, curseurs, badges, éléments de menu, logo)

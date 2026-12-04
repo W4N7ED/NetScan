@@ -1,7 +1,10 @@
 //! Fenêtre principale — d'après le design Claude Design « NetScan · egui ».
 
+mod cards;
+
 use crate::history::{self, Change};
 use crate::icons::{self, Icon};
+use crate::netcfg::{self, Adapter};
 use crate::scanner::{
     self, fmt_thousands, Detection, HostResult, LocalNet, ScanConfig, ScanEvent, ScanHandle,
     EXPORT_HEADERS, PORT_PRESETS, WEB_PORTS,
@@ -14,7 +17,10 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use cards::CardForm;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const SHORTCUTS: &str = "F5 Lancer · Échap Arrêter / désélectionner · Clic droit : actions";
@@ -85,6 +91,23 @@ enum MsgKind {
     Warn,
     Err,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Scan,
+    Cards,
+}
+
+/// Modification en cours avec les droits administrateur.
+enum Job {
+    /// Nouvelle configuration d'une carte (son nom).
+    Configure(String),
+    /// IP temporaire, puis scan complet (`then` vide) ou rescan d'un hôte.
+    TempIp { ip: Ipv4Addr, flag: PathBuf, then: Option<Ipv4Addr> },
+}
+
+/// Modification lancée : nature, texte d'attente, résultat.
+type RunningJob = (Job, String, mpsc::Receiver<Result<(), String>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanEnd {
@@ -269,6 +292,22 @@ pub struct NetScanApp {
     menu_target: Option<Ipv4Addr>,
     /// Horodatage de la dernière entrée clavier traitée (egui peut rejouer une image en 2 passes).
     last_input_time: f64,
+    page: Page,
+    /// Cartes réseau, relues toutes les 2 s avec `nets`.
+    adapters: Vec<Adapter>,
+    nets_at: Instant,
+    /// Carte affichée dans la page « Cartes réseau » (index d'interface).
+    card: Option<u32>,
+    form: CardForm,
+    /// Configuration actuelle de la carte, pour savoir ce que le formulaire change.
+    form_base: CardForm,
+    job: Option<RunningJob>,
+    /// Ajouter une IP temporaire quand la plage est hors des réseaux de ce PC.
+    temp_on: bool,
+    /// IP temporaire en place, et le fichier dont la suppression la retire.
+    temp_ip: Option<(Ipv4Addr, PathBuf)>,
+    /// Plus petite et plus grande adresse de la plage hors des réseaux de ce PC.
+    offlink: Option<(Ipv4Addr, Ipv4Addr)>,
     #[cfg(debug_assertions)]
     script: Option<crate::demo::Script>,
 }
@@ -335,9 +374,20 @@ impl NetScanApp {
             menu_open: std::cell::Cell::new(false),
             menu_target: None,
             last_input_time: -1.0,
+            page: Page::Scan,
+            adapters: netcfg::adapters(),
+            nets_at: Instant::now(),
+            card: None,
+            form: CardForm::default(),
+            form_base: CardForm::default(),
+            job: None,
+            temp_on: false,
+            temp_ip: None,
+            offlink: None,
             #[cfg(debug_assertions)]
             script: crate::demo::Script::from_env(),
         };
+        app.load_form();
         app.load_last_scan();
         app
     }
@@ -442,8 +492,10 @@ impl NetScanApp {
 
     fn range_status(&mut self) -> Result<usize, String> {
         if self.range_cache.0 != self.s.range {
-            let r = scanner::parse_ip_range(&self.s.range).map(|v| v.len());
-            self.range_cache = (self.s.range.clone(), r);
+            let r = scanner::parse_ip_range(&self.s.range);
+            let off = || r.iter().flatten().copied().filter(|ip| !self.nets.iter().any(|n| n.contains(*ip)));
+            self.offlink = off().min().zip(off().max());
+            self.range_cache = (self.s.range.clone(), r.map(|v| v.len()));
         }
         self.range_cache.1.clone()
     }
@@ -466,6 +518,9 @@ impl NetScanApp {
     }
 
     fn status_line(&self) -> (MsgKind, String) {
+        if let Some((_, text, _)) = &self.job {
+            return (MsgKind::Spin, text.clone());
+        }
         if let Some(m) = &self.message {
             return m.clone();
         }
@@ -513,10 +568,10 @@ impl NetScanApp {
     // -- Scan ---------------------------------------------------------------
 
     fn start_scan(&mut self, ctx: &egui::Context) {
-        if self.scan.is_some() {
+        if self.scan.is_some() || self.job.is_some() {
             return;
         }
-        let targets = match scanner::parse_ip_range(&self.s.range) {
+        let mut targets = match scanner::parse_ip_range(&self.s.range) {
             Ok(t) => t,
             Err(e) => {
                 self.message = Some((MsgKind::Err, format!("Plage IP invalide : {}.", lower_first(&e))));
@@ -530,6 +585,16 @@ impl NetScanApp {
                 return;
             }
         };
+        // Réseau où ce PC n'a pas d'adresse : on lui en ajoute une le temps du scan.
+        if self.temp_on && self.temp_ip.is_none() {
+            if let Some(Ok(plan)) = self.offlink.map(|b| self.temp_plan(b)) {
+                self.add_temp_ip(ctx, plan, None);
+                return;
+            }
+        }
+        if let Some((ip, _)) = &self.temp_ip {
+            targets.retain(|t| t != ip);
+        }
 
         // Les résultats affichés deviennent la référence de comparaison.
         self.rescan = None;
@@ -574,7 +639,7 @@ impl NetScanApp {
             self.message = Some((MsgKind::Warn, "Un scan est en cours : attendez sa fin pour rescanner un hôte.".into()));
             return;
         }
-        if self.rescan.is_some() {
+        if self.rescan.is_some() || self.job.is_some() {
             return;
         }
         let ports = match scanner::parse_ports(&self.s.ports) {
@@ -584,6 +649,12 @@ impl NetScanApp {
                 return;
             }
         };
+        if self.temp_on && self.temp_ip.is_none() && !self.nets.iter().any(|n| n.contains(ip)) {
+            if let Ok(plan) = self.temp_plan((ip, ip)) {
+                self.add_temp_ip(ctx, plan, Some(ip));
+                return;
+            }
+        }
         let cfg = ScanConfig {
             targets: vec![ip],
             ports,
@@ -609,6 +680,7 @@ impl NetScanApp {
         }
         let Some(mut r) = done else { return };
         self.rescan = None;
+        self.remove_temp_ip();
         let Some(i) = self.results.iter().position(|h| h.ip == r.ip) else { return };
         let (old_name, old_mac) = (self.results[i].hostname.clone(), self.results[i].mac);
         let was_known = self.results[i].is_up() || self.is_gone(&self.results[i]);
@@ -660,6 +732,7 @@ impl NetScanApp {
         if let Some(cancelled) = finished {
             self.scan = None;
             self.stopping = false;
+            self.remove_temp_ip();
             let up = self.up_count();
             let ports: usize = self.results.iter().map(|h| h.open_ports.len()).sum();
             if cancelled {
@@ -688,6 +761,82 @@ impl NetScanApp {
             }
             self.message = None;
             self.save_last_scan();
+        }
+    }
+
+    // -- Cartes réseau, IP temporaire ----------------------------------------
+
+    /// Relit les réseaux et les cartes de ce PC (toutes les 2 s, et après chaque modification).
+    fn refresh_nets(&mut self) {
+        self.nets = scanner::local_networks();
+        self.adapters = netcfg::adapters();
+        self.nets_at = Instant::now();
+        self.range_cache.0 = "\0".into(); // les adresses hors réseau dépendent des réseaux
+        // Formulaire pas encore modifié : il suit la configuration de la carte.
+        if self.form == self.form_base || self.card_adapter().is_none() {
+            self.load_form();
+        }
+    }
+
+    /// IP temporaire qui rendrait joignables les adresses `lo` à `hi`, hors des réseaux de ce PC :
+    /// (carte, adresse, longueur du masque).
+    fn temp_plan(&self, (lo, hi): (Ipv4Addr, Ipv4Addr)) -> Result<(Adapter, Ipv4Addr, u8), String> {
+        let (ip, prefix) = netcfg::temp_subnet(lo, hi).ok_or("Plage trop étendue pour une IP temporaire (/16 au plus).")?;
+        let a = self.adapters.iter().find(|a| a.up && a.physical).ok_or("Aucune carte réseau connectée.")?;
+        Ok((a.clone(), ip, prefix))
+    }
+
+    /// Ajoute l'IP temporaire (confirmation Windows), puis lance le scan, ou le rescan de `then`.
+    fn add_temp_ip(&mut self, ctx: &egui::Context, (a, ip, prefix): (Adapter, Ipv4Addr, u8), then: Option<Ipv4Addr>) {
+        let flag = netcfg::temp_file("flag");
+        if let Err(e) = std::fs::write(&flag, "") {
+            self.message = Some((MsgKind::Err, format!("IP temporaire non ajoutée : {e}")));
+            return;
+        }
+        let text = format!("Ajout de l'IP temporaire {ip}/{prefix} sur {}… Confirmez dans la fenêtre Windows.", a.name);
+        let f = flag.clone();
+        self.run_job(ctx, Job::TempIp { ip, flag, then }, text, move || netcfg::add_temp_address(&a, ip, prefix, &f));
+    }
+
+    /// Retire l'IP temporaire : son script administrateur la supprime dès que le fichier disparaît.
+    fn remove_temp_ip(&mut self) {
+        if let Some((_, flag)) = self.temp_ip.take() {
+            let _ = std::fs::remove_file(flag);
+        }
+    }
+
+    /// Lance une modification en arrière-plan (la confirmation Windows bloque jusqu'à la réponse).
+    fn run_job(&mut self, ctx: &egui::Context, job: Job, text: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        self.job = Some((job, text, rx));
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(res) = self.job.as_ref().and_then(|j| j.2.try_recv().ok()) else { return };
+        let Some((job, _, _)) = self.job.take() else { return };
+        self.refresh_nets();
+        match (job, res) {
+            (Job::Configure(name), Ok(())) => {
+                self.load_form();
+                self.message = Some((MsgKind::Ok, format!("{name} : nouvelle configuration appliquée.")));
+            }
+            (Job::Configure(name), Err(e)) => self.message = Some((MsgKind::Err, format!("{name} non modifiée : {e}."))),
+            (Job::TempIp { ip, flag, then }, Ok(())) => {
+                self.temp_ip = Some((ip, flag));
+                match then {
+                    None => self.start_scan(ctx),
+                    Some(host) => self.start_rescan(ctx, host),
+                }
+            }
+            (Job::TempIp { flag, .. }, Err(e)) => {
+                let _ = std::fs::remove_file(flag);
+                self.message = Some((MsgKind::Err, format!("IP temporaire non ajoutée : {e}.")));
+            }
         }
     }
 
@@ -1020,7 +1169,7 @@ impl NetScanApp {
     }
 
     fn sidebar_body(&mut self, ui: &mut Ui, p: &'static Palette) {
-        let running = self.scan.is_some();
+        let running = self.scan.is_some() || matches!(self.job, Some((Job::TempIp { .. }, _, _)));
         let range_st = self.range_status();
         let ports_st = self.ports_status();
         let full_w = ui.available_width();
@@ -1062,6 +1211,24 @@ impl NetScanApp {
                 match &range_st {
                     Ok(n) => hint_line(ui, p, Some((&icons::CHECK, p.ok)), &format!("{} à analyser", plural(*n, "adresse", "adresses")), p.text3),
                     Err(e) => hint_line(ui, p, Some((&icons::ALERT_CIRCLE, p.err)), e, p.err),
+                }
+                // Réseau où ce PC n'a pas d'adresse : IP temporaire le temps du scan.
+                let plan = self.offlink.map(|b| self.temp_plan(b));
+                if plan.is_some() {
+                    hint_line(ui, p, Some((&icons::WARNING, p.warn)), "Ce PC n'a pas d'adresse dans ce réseau.", p.warn);
+                }
+                match plan {
+                    Some(Ok((a, ip, prefix))) => {
+                        ui.add_space(4.0);
+                        option_row(ui, p, &mut self.temp_on, "IP temporaire pendant le scan", None);
+                        ui.horizontal(|ui| {
+                            ui.add_space(44.0);
+                            let text = format!("{ip}/{prefix} sur {}, retirée à la fin du scan", a.name);
+                            ui.add(Label::new(RichText::new(text).font(regular(11.5)).color(p.text3)).wrap());
+                        });
+                    }
+                    Some(Err(e)) => hint_line(ui, p, None, &e, p.text3),
+                    None => {}
                 }
                 ui.add_space(10.0);
 
@@ -1107,7 +1274,7 @@ impl NetScanApp {
                     self.message = None;
                 }
                 if refresh {
-                    self.nets = scanner::local_networks();
+                    self.refresh_nets();
                     self.message = Some((
                         MsgKind::Info,
                         format!("{} détecté(s).", plural(self.nets.len(), "réseau", "réseaux")),
@@ -1225,7 +1392,7 @@ impl NetScanApp {
                 .kbd("Échap")
                 .enabled(!self.stopping)
         } else {
-            Button::new(Kind::Primary, "Lancer le scan").icon(&icons::PLAY).kbd("F5").enabled(can)
+            Button::new(Kind::Primary, "Lancer le scan").icon(&icons::PLAY).kbd("F5").enabled(can && self.job.is_none())
         };
         let resp = button.size(width, 40.0).font(semibold(14.0)).show(ui, p);
         let resp = if !running && !can {
@@ -1774,6 +1941,11 @@ impl NetScanApp {
 impl eframe::App for NetScanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.poll_job(ctx);
+        if self.nets_at.elapsed() >= Duration::from_secs(2) {
+            self.refresh_nets();
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
         let _ = self.range_status();
         let _ = self.ports_status();
         self.handle_keys(ctx);
@@ -1793,10 +1965,13 @@ impl eframe::App for NetScanApp {
         self.menu_open.set(false);
         self.status_bar(ctx, p);
         self.sidebar(ctx, p);
-        title_bar(ctx, p);
+        title_bar(ctx, p, &mut self.page);
         egui::CentralPanel::default()
             .frame(Frame::none().fill(p.bg).inner_margin(Margin { left: 16.0, right: 16.0, top: 4.0, bottom: 16.0 }))
-            .show(ctx, |ui| self.main_area(ui, p, &mut acts));
+            .show(ctx, |ui| match self.page {
+                Page::Scan => self.main_area(ui, p, &mut acts),
+                Page::Cards => self.cards_page(ui, p, &mut acts),
+            });
         resize_handles(ctx);
         #[cfg(debug_assertions)]
         if self.script.as_ref().is_some_and(|s| s.pending()) {
@@ -1881,8 +2056,8 @@ enum Caption {
     Close,
 }
 
-/// Bandeau du haut, de la couleur du fond : uniquement réduire / agrandir / fermer.
-fn title_bar(ctx: &egui::Context, p: &'static Palette) {
+/// Bandeau du haut, de la couleur du fond : onglets des pages, puis réduire / agrandir / fermer.
+fn title_bar(ctx: &egui::Context, p: &'static Palette, page: &mut Page) {
     egui::TopBottomPanel::top("titlebar")
         .exact_height(TITLE_H)
         .show_separator_line(false)
@@ -1890,6 +2065,23 @@ fn title_bar(ctx: &egui::Context, p: &'static Palette) {
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             window_drag(ui, rect, "drag_title");
+            let mut x = rect.left() + 6.0;
+            for (pg, label) in [(Page::Scan, "Scan"), (Page::Cards, "Cartes réseau")] {
+                let tw = w::galley(ui, label, semibold(13.0), p.text).size().x;
+                let r = Rect::from_min_size(pos2(x, rect.top()), vec2(tw + 20.0, TITLE_H));
+                let resp = ui.interact(r, ui.id().with(("page", label)), Sense::click());
+                let active = *page == pg;
+                let color = if active || resp.hovered() { p.text } else { p.text3 };
+                w::text_at(ui.painter(), w::galley(ui, label, semibold(13.0), color), r.left() + 10.0, r.center().y);
+                if active {
+                    let bar = Rect::from_min_max(pos2(r.left() + 10.0, r.bottom() - 2.0), pos2(r.right() - 10.0, r.bottom()));
+                    ui.painter().rect_filled(bar, 1.0, p.accent);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *page = pg;
+                }
+                x = r.right();
+            }
             let maximized = is_maximized(ctx);
             let mut x = rect.right();
             for kind in [Caption::Close, Caption::Maximize, Caption::Minimize] {
