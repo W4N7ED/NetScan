@@ -1,7 +1,10 @@
 //! Fenêtre principale — d'après le design Claude Design « NetScan · egui ».
 
 mod cards;
+mod dhcp_page;
+mod tools_page;
 
+use crate::dhcp;
 use crate::history::{self, Change};
 use crate::icons::{self, Icon};
 use crate::netcfg::{self, Adapter};
@@ -10,6 +13,7 @@ use crate::scanner::{
     EXPORT_HEADERS, PORT_PRESETS, WEB_PORTS,
 };
 use crate::theme::{self, mono, regular, semibold, stroke, Palette};
+use crate::tools;
 use crate::widgets::{self as w, Button, Input, Kind};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Frame, Label, Layout, Margin, Rect, RichText,
@@ -18,6 +22,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use cards::CardForm;
+use dhcp_page::DhcpForm;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -49,6 +54,8 @@ pub struct Settings {
     pub win_pos: Option<[f32; 2]>,
     /// Ordre des colonnes du tableau.
     pub col_order: Vec<ColKind>,
+    /// Groupes de ports créés par l'utilisateur : (nom, liste).
+    pub port_groups: Vec<(String, String)>,
 }
 
 impl Default for Settings {
@@ -67,6 +74,7 @@ impl Default for Settings {
             win_size: None,
             win_pos: None,
             col_order: ColKind::DEFAULT_ORDER.to_vec(),
+            port_groups: Vec::new(),
         }
     }
 }
@@ -95,7 +103,9 @@ enum MsgKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Scan,
+    Tools,
     Cards,
+    Dhcp,
 }
 
 /// Modification en cours avec les droits administrateur.
@@ -104,6 +114,10 @@ enum Job {
     Configure(String),
     /// IP temporaire, puis scan complet (`then` vide) ou rescan d'un hôte.
     TempIp { ip: Ipv4Addr, flag: PathBuf, then: Option<Ipv4Addr> },
+    /// Port DHCP ouvert dans le pare-feu, puis démarrage du serveur.
+    Dhcp { cfg: dhcp::Config, flag: PathBuf },
+    /// Programme ouvert en administrateur ; `true` : NetScan relancé, cette fenêtre se ferme.
+    Admin(bool),
 }
 
 /// Modification lancée : nature, texte d'attente, résultat.
@@ -120,8 +134,8 @@ enum Launch {
     Rdp(Ipv4Addr),
     Smb(Ipv4Addr),
     Ssh(Ipv4Addr),
-    PingT(Ipv4Addr),
-    Tracert(Ipv4Addr),
+    /// Vraie fenêtre de console (« cmd » ou « powershell »).
+    Shell(&'static str),
     Wol([u8; 6]),
 }
 
@@ -129,6 +143,8 @@ enum Launch {
 enum Act {
     Copy(String, String),
     Launch(Launch),
+    /// Ouvre un outil de la page « Outils » sur un hôte et le lance.
+    Tool(usize, Ipv4Addr),
     Rescan(Ipv4Addr),
     Select(Ipv4Addr),
     /// Clic droit : la ligne sera sélectionnée à la fermeture du menu.
@@ -308,12 +324,38 @@ pub struct NetScanApp {
     temp_ip: Option<(Ipv4Addr, PathBuf)>,
     /// Plus petite et plus grande adresse de la plage hors des réseaux de ce PC.
     offlink: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// Serveur DHCP : carte servie, formulaire, serveur en marche avec le fichier qui garde
+    /// le port du pare-feu ouvert, appareils servis, autre serveur repéré sur le réseau.
+    dhcp_card: Option<u32>,
+    dhcp_form: DhcpForm,
+    dhcp: Option<(dhcp::Server, PathBuf)>,
+    dhcp_leases: Vec<dhcp::Lease>,
+    dhcp_other: Option<Ipv4Addr>,
+    /// Nom du groupe de ports en cours d'enregistrement (formulaire ouvert).
+    group_name: Option<String>,
+    /// Page « Outils » : outil choisi, cible, outil en cours, lignes affichées.
+    tool: usize,
+    tool_target: String,
+    tool_run: Option<tools::Run>,
+    tool_out: Vec<String>,
+    /// Ligne tapée dans l'invite de commandes.
+    console_input: String,
+    /// NetScan tourne en administrateur.
+    admin: bool,
+    /// Pour rafraîchir l'affichage depuis les fils des outils.
+    ctx: egui::Context,
+    /// « Relancer NetScan en admin » demandé depuis cette console (« cmd » ou « powershell ») ;
+    /// traité dans `update`, qui a accès aux réglages.
+    want_admin: Option<&'static str>,
     #[cfg(debug_assertions)]
     script: Option<crate::demo::Script>,
 }
 
 impl NetScanApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cli_range: Option<String>, autostart: bool) -> Self {
+    /// `console` : ouvrir directement cette console, « cmd » ou « powershell » (NetScan relancé
+    /// en administrateur).
+    pub fn new(cc: &eframe::CreationContext<'_>, cli_range: Option<String>, autostart: bool, console: Option<String>) -> Self {
+        let console = console.and_then(|c| tools::CONSOLES.iter().position(|t| t.cmd[0] == c));
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::setup_fonts(&cc.egui_ctx);
         let stored: Option<Settings> = cc.storage.and_then(|st| eframe::get_value(st, eframe::APP_KEY));
@@ -374,7 +416,7 @@ impl NetScanApp {
             menu_open: std::cell::Cell::new(false),
             menu_target: None,
             last_input_time: -1.0,
-            page: Page::Scan,
+            page: if console.is_some() { Page::Tools } else { Page::Scan },
             adapters: netcfg::adapters(),
             nets_at: Instant::now(),
             card: None,
@@ -384,10 +426,27 @@ impl NetScanApp {
             temp_on: false,
             temp_ip: None,
             offlink: None,
+            dhcp_card: None,
+            dhcp_form: DhcpForm::default(),
+            dhcp: None,
+            dhcp_leases: Vec::new(),
+            dhcp_other: None,
+            group_name: None,
+            tool: console.map_or(0, |i| tools::TOOLS.len() + i),
+            tool_target: String::new(),
+            tool_run: None,
+            tool_out: Vec::new(),
+            console_input: String::new(),
+            admin: netcfg::is_admin(),
+            ctx: cc.egui_ctx.clone(),
+            want_admin: None,
             #[cfg(debug_assertions)]
             script: crate::demo::Script::from_env(),
         };
         app.load_form();
+        if console.is_some() {
+            app.start_console();
+        }
         app.load_last_scan();
         app
     }
@@ -764,6 +823,19 @@ impl NetScanApp {
         }
     }
 
+    /// Enregistre la liste de ports actuelle sous le nom saisi (remplace un groupe du même nom).
+    fn save_group(&mut self) {
+        let Some(name) = self.group_name.take().map(|n| n.trim().to_string()) else { return };
+        if name == "Personnalisé" || PORT_PRESETS.iter().any(|(n, _)| *n == name) {
+            self.message = Some((MsgKind::Warn, format!("« {name} » est déjà un préréglage : choisissez un autre nom.")));
+            self.group_name = Some(name);
+            return;
+        }
+        self.s.port_groups.retain(|(n, _)| *n != name);
+        self.s.port_groups.push((name.clone(), self.s.ports.trim().to_string()));
+        self.message = Some((MsgKind::Ok, format!("Groupe de ports « {name} » enregistré.")));
+    }
+
     // -- Cartes réseau, IP temporaire ----------------------------------------
 
     /// Relit les réseaux et les cartes de ce PC (toutes les 2 s, et après chaque modification).
@@ -821,11 +893,14 @@ impl NetScanApp {
         let Some((job, _, _)) = self.job.take() else { return };
         self.refresh_nets();
         match (job, res) {
-            (Job::Configure(name), Ok(())) => {
+            (Job::Configure(name), res) => {
+                // Même après une erreur : une partie des changements a pu passer.
                 self.load_form();
-                self.message = Some((MsgKind::Ok, format!("{name} : nouvelle configuration appliquée.")));
+                self.message = Some(match res {
+                    Ok(()) => (MsgKind::Ok, format!("{name} : nouvelle configuration appliquée.")),
+                    Err(e) => (MsgKind::Err, format!("{name} non modifiée : {e}.")),
+                });
             }
-            (Job::Configure(name), Err(e)) => self.message = Some((MsgKind::Err, format!("{name} non modifiée : {e}."))),
             (Job::TempIp { ip, flag, then }, Ok(())) => {
                 self.temp_ip = Some((ip, flag));
                 match then {
@@ -833,6 +908,26 @@ impl NetScanApp {
                     Some(host) => self.start_rescan(ctx, host),
                 }
             }
+            (Job::Dhcp { cfg, flag }, res) => {
+                let ctx = ctx.clone();
+                match res.and_then(|()| dhcp::start(cfg, move || ctx.request_repaint())) {
+                    Ok(server) => {
+                        self.dhcp = Some((server, flag));
+                        self.dhcp_leases.clear();
+                        self.dhcp_other = None;
+                        self.message = Some((MsgKind::Ok, "Serveur DHCP démarré.".into()));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(flag);
+                        self.message = Some((MsgKind::Err, format!("Serveur DHCP non démarré : {e}.")));
+                    }
+                }
+            }
+            (Job::Admin(relaunch), res) => match res {
+                Ok(()) if relaunch => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => {}
+                Err(e) => self.message = Some((MsgKind::Err, format!("Lancement en administrateur impossible : {e}."))),
+            },
             (Job::TempIp { flag, .. }, Err(e)) => {
                 let _ = std::fs::remove_file(flag);
                 self.message = Some((MsgKind::Err, format!("IP temporaire non ajoutée : {e}.")));
@@ -971,6 +1066,12 @@ impl NetScanApp {
                 self.message = Some((MsgKind::Ok, msg));
             }
             Act::Launch(l) => self.launch(l),
+            Act::Tool(i, ip) => {
+                self.page = Page::Tools;
+                self.tool = i;
+                self.tool_target = ip.to_string();
+                self.run_tool();
+            }
             Act::Rescan(ip) => self.start_rescan(ctx, ip),
             Act::Select(ip) => {
                 self.selected = Some(ip);
@@ -1013,8 +1114,7 @@ impl NetScanApp {
             Launch::Rdp(ip) => launch("mstsc", &[&format!("/v:{ip}")]),
             Launch::Smb(ip) => launch("explorer.exe", &[&format!(r"\\{ip}")]),
             Launch::Ssh(ip) => console(&["ssh", &ip.to_string()]),
-            Launch::PingT(ip) => console(&["ping", "-t", &ip.to_string()]),
-            Launch::Tracert(ip) => console(&["tracert", &ip.to_string()]),
+            Launch::Shell(program) => launch("cmd", &["/C", "start", "", program]),
             Launch::Wol(mac) => scanner::wake_on_lan(mac).map(|()| {
                 self.message = Some((
                     MsgKind::Ok,
@@ -1050,7 +1150,9 @@ impl NetScanApp {
             self.want_start = true;
         }
         if esc {
-            if self.scan.is_some() {
+            if self.page == Page::Tools && self.tool_run.is_some() {
+                self.stop_tool();
+            } else if self.scan.is_some() {
                 self.stop_scan();
             } else if !typing && !self.menu_open.get() {
                 self.selected = None;
@@ -1283,8 +1385,12 @@ impl NetScanApp {
                 ui.add_space(10.0);
 
                 // --- Ports TCP ---
-                let current_preset = preset_name(&self.s.ports);
-                let mut chosen: Option<&'static str> = None;
+                let current_preset = preset_name(&self.s.ports, &self.s.port_groups);
+                // Liste valide, non vide et pas encore enregistrée : elle peut devenir un groupe.
+                let can_save = current_preset == "Personnalisé" && matches!(&ports_st, Ok(n) if *n > 0);
+                let mut chosen: Option<String> = None;
+                let mut delete: Option<usize> = None;
+                let mut save = false;
                 ui.horizontal(|ui| {
                     w::field_label(ui, p, "Ports TCP");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1300,10 +1406,32 @@ impl NetScanApp {
                                 26.0,
                                 RichText::new(current_preset).font(regular(12.0)).color(p.text2),
                                 |ui| {
+                                    ui.set_min_width(250.0);
                                     for (name, list) in PORT_PRESETS {
                                         if ui.selectable_label(*name == current_preset, *name).on_hover_text(*list).clicked() {
-                                            chosen = Some(list);
+                                            chosen = Some(list.to_string());
                                         }
+                                    }
+                                    if !self.s.port_groups.is_empty() {
+                                        w::menu_separator(ui, p);
+                                    }
+                                    for (k, (name, list)) in self.s.port_groups.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui.selectable_label(name == current_preset, name).on_hover_text(list).clicked() {
+                                                chosen = Some(list.clone());
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let r = Button::new(Kind::Ghost, "").icon(&icons::X).icon_size(12.0).size(22.0, 22.0).show(ui, p);
+                                                if r.on_hover_text("Supprimer ce groupe").clicked() {
+                                                    delete = Some(k);
+                                                }
+                                            });
+                                        });
+                                    }
+                                    w::menu_separator(ui, p);
+                                    let r = ui.add_enabled(can_save, egui::SelectableLabel::new(false, "Enregistrer la liste comme groupe…"));
+                                    if r.on_disabled_hover_text("Saisissez d'abord une liste de ports qui n'est pas déjà un groupe.").clicked() {
+                                        save = true;
                                     }
                                 },
                             );
@@ -1311,8 +1439,12 @@ impl NetScanApp {
                     });
                 });
                 if let Some(list) = chosen {
-                    self.s.ports = list.to_string();
+                    self.s.ports = list;
                     self.message = None;
+                }
+                if let Some(k) = delete {
+                    let (name, _) = self.s.port_groups.remove(k);
+                    self.message = Some((MsgKind::Info, format!("Groupe de ports « {name} » supprimé.")));
                 }
                 let out = w::input(
                     ui,
@@ -1345,6 +1477,44 @@ impl NetScanApp {
                     Ok(0) => hint_line(ui, p, None, "Aucun port : ping seul", p.text3),
                     Ok(n) => hint_line(ui, p, None, &format!("{} · vide = ping seul", plural(*n, "port", "ports")), p.text3),
                     Err(e) => hint_line(ui, p, Some((&icons::ALERT_CIRCLE, p.err)), e, p.err),
+                }
+                if save {
+                    self.group_name = Some(String::new());
+                }
+                if let Some(name) = &mut self.group_name {
+                    ui.add_space(4.0);
+                    let out = w::input(
+                        ui,
+                        p,
+                        Input {
+                            text: name,
+                            id: "group_name",
+                            hint: "Nom du groupe, ex. Caméras",
+                            width: full_w,
+                            height: 32.0,
+                            mono: false,
+                            error: false,
+                            search: false,
+                            clearable: false,
+                            highlight: true,
+                        },
+                    );
+                    if save {
+                        out.response.request_focus();
+                    }
+                    let named = !name.trim().is_empty() && can_save;
+                    let mut store = out.submitted && named;
+                    let mut close = out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        store |= Button::new(Kind::Primary, "Enregistrer le groupe").size(0.0, 28.0).enabled(named).show(ui, p).clicked();
+                        close |= Button::new(Kind::Secondary, "Annuler").size(0.0, 28.0).show(ui, p).clicked();
+                    });
+                    if store {
+                        self.save_group();
+                    } else if close {
+                        self.group_name = None;
+                    }
                 }
                 ui.add_space(10.0);
 
@@ -1939,9 +2109,26 @@ impl NetScanApp {
 }
 
 impl eframe::App for NetScanApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(program) = self.want_admin.take() {
+            // Réglages enregistrés avant que la nouvelle fenêtre les relise.
+            if let Some(storage) = frame.storage_mut() {
+                self.save(storage);
+                storage.flush();
+            }
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let text = "Relance de NetScan en administrateur… Confirmez dans la fenêtre Windows.".to_string();
+                    let exe = exe.to_string_lossy().into_owned();
+                    self.run_job(ctx, Job::Admin(true), text, move || netcfg::run_as_admin(&exe, &format!("--{program}")));
+                }
+                Err(e) => self.message = Some((MsgKind::Err, format!("Relance impossible : {e}."))),
+            }
+        }
         self.poll_scan();
         self.poll_job(ctx);
+        self.poll_dhcp();
+        self.poll_tool();
         if self.nets_at.elapsed() >= Duration::from_secs(2) {
             self.refresh_nets();
         }
@@ -1970,7 +2157,9 @@ impl eframe::App for NetScanApp {
             .frame(Frame::none().fill(p.bg).inner_margin(Margin { left: 16.0, right: 16.0, top: 4.0, bottom: 16.0 }))
             .show(ctx, |ui| match self.page {
                 Page::Scan => self.main_area(ui, p, &mut acts),
+                Page::Tools => self.tools_page(ui, p, &mut acts),
                 Page::Cards => self.cards_page(ui, p, &mut acts),
+                Page::Dhcp => self.dhcp_page(ui, p),
             });
         resize_handles(ctx);
         #[cfg(debug_assertions)]
@@ -2066,7 +2255,7 @@ fn title_bar(ctx: &egui::Context, p: &'static Palette, page: &mut Page) {
             let rect = ui.max_rect();
             window_drag(ui, rect, "drag_title");
             let mut x = rect.left() + 6.0;
-            for (pg, label) in [(Page::Scan, "Scan"), (Page::Cards, "Cartes réseau")] {
+            for (pg, label) in [(Page::Scan, "Scan"), (Page::Tools, "Outils"), (Page::Cards, "Cartes réseau"), (Page::Dhcp, "Serveur DHCP")] {
                 let tw = w::galley(ui, label, semibold(13.0), p.text).size().x;
                 let r = Rect::from_min_size(pos2(x, rect.top()), vec2(tw + 20.0, TITLE_H));
                 let resp = ui.interact(r, ui.id().with(("page", label)), Sense::click());
@@ -2379,8 +2568,8 @@ fn details_actions(ui: &mut Ui, p: &Palette, h: &HostResult, acts: &mut Vec<Act>
     if h.open_ports.contains(&22) {
         items.push(Item::Do(&icons::TERMINAL, "SSH", Act::Launch(Launch::Ssh(h.ip))));
     }
-    items.push(Item::Do(&icons::ACTIVITY, "Ping continu", Act::Launch(Launch::PingT(h.ip))));
-    items.push(Item::Do(&icons::ROUTE, "Traceroute", Act::Launch(Launch::Tracert(h.ip))));
+    items.push(Item::Do(&icons::ACTIVITY, "Ping continu", Act::Tool(tools::PING, h.ip)));
+    items.push(Item::Do(&icons::ROUTE, "Traceroute", Act::Tool(tools::TRACEROUTE, h.ip)));
     if let Some(mac) = h.mac {
         items.push(Item::Do(&icons::POWER, "Wake-on-LAN", Act::Launch(Launch::Wol(mac))));
     }
@@ -2494,8 +2683,8 @@ fn host_menu(ui: &mut Ui, p: &'static Palette, h: &HostResult, acts: &mut Vec<Ac
         item(ui, p, Some(&icons::TERMINAL), "Ouvrir en SSH", None, Act::Launch(Launch::Ssh(h.ip)), acts);
     }
     w::menu_separator(ui, p);
-    item(ui, p, Some(&icons::ACTIVITY), "Ping continu", None, Act::Launch(Launch::PingT(h.ip)), acts);
-    item(ui, p, Some(&icons::ROUTE), "Traceroute", None, Act::Launch(Launch::Tracert(h.ip)), acts);
+    item(ui, p, Some(&icons::ACTIVITY), "Ping continu", None, Act::Tool(tools::PING, h.ip), acts);
+    item(ui, p, Some(&icons::ROUTE), "Traceroute", None, Act::Tool(tools::TRACEROUTE, h.ip), acts);
     item(ui, p, Some(&icons::REFRESH), "Rescanner cet hôte", None, Act::Rescan(h.ip), acts);
     if let Some(mac) = h.mac {
         w::menu_separator(ui, p);
@@ -2548,23 +2737,19 @@ fn date_fr(s: &str) -> String {
     }
 }
 
-fn preset_name(ports: &str) -> &'static str {
+/// Préréglage ou groupe de l'utilisateur qui correspond à la liste, sinon « Personnalisé ».
+fn preset_name<'a>(ports: &str, groups: &'a [(String, String)]) -> &'a str {
     let Ok(current) = scanner::parse_ports(ports) else { return "Personnalisé" };
     PORT_PRESETS
         .iter()
+        .copied()
+        .chain(groups.iter().map(|(name, list)| (name.as_str(), list.as_str())))
         .find(|(_, list)| scanner::parse_ports(list).is_ok_and(|v| v == current))
-        .map_or("Personnalisé", |(name, _)| *name)
+        .map_or("Personnalisé", |(name, _)| name)
 }
 
 fn launch(program: &str, args: &[&str]) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd.spawn().map(|_| ())
+    tools::hidden(program).args(args).spawn().map(|_| ())
 }
 
 /// Ouvre une nouvelle console qui exécute la commande.
@@ -2580,5 +2765,18 @@ pub fn app_icon() -> egui::IconData {
         rgba: crate::icon::logo_rgba(64),
         width: 64,
         height: 64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_names() {
+        let groups = vec![("Caméras".to_string(), "80, 554,8000".to_string())];
+        assert_eq!(preset_name("80,443,8000,8008,8080,8081,8443,8888,9443", &groups), "Web");
+        assert_eq!(preset_name("554,80,8000", &groups), "Caméras");
+        assert_eq!(preset_name("22,80", &groups), "Personnalisé");
     }
 }

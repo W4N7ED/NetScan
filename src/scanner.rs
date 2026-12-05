@@ -738,7 +738,7 @@ pub fn wake_on_lan(mac: [u8; 6]) -> std::io::Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-mod sys {
+pub mod sys {
     use std::ffi::c_void;
     use std::net::Ipv4Addr;
     use std::time::Duration;
@@ -832,7 +832,7 @@ mod sys {
 }
 
 #[cfg(not(windows))]
-mod sys {
+pub mod sys {
     use std::net::Ipv4Addr;
     use std::time::Duration;
     pub fn ping(_ip: Ipv4Addr, _timeout: Duration) -> Option<u32> {

@@ -7,6 +7,7 @@ use crate::netcfg::{self, Adapter, Ipv4Cfg};
 use crate::scanner::{self, format_mac};
 use crate::theme::{mono, regular, semibold, stroke, Palette};
 use crate::widgets::{self as w, Button, Input, Kind};
+use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{self, pos2, vec2, Align, Frame, Layout, Margin, Rect, Sense, Ui, UiBuilder};
 use std::net::Ipv4Addr;
 
@@ -23,7 +24,7 @@ pub struct CardForm {
 }
 
 /// Champ du formulaire en faute, et pourquoi.
-type FormError = (&'static str, String);
+pub(super) type FormError = (&'static str, String);
 
 impl CardForm {
     /// Formulaire rempli avec la configuration actuelle de la carte.
@@ -33,7 +34,7 @@ impl CardForm {
         Self {
             dhcp: a.dhcp,
             ip: text(first.map(|x| &x.0)),
-            mask: first.map(|x| mask_of(x.1).to_string()).unwrap_or_default(),
+            mask: first.map(|x| netcfg::mask_of(x.1).to_string()).unwrap_or_default(),
             gateway: text(a.gateway.as_ref()),
             dns1: text(a.dns.first()),
             dns2: text(a.dns.get(1)),
@@ -60,7 +61,7 @@ impl CardForm {
     fn parse(&self) -> Result<Ipv4Cfg, FormError> {
         let ip = scanner::parse_ip(self.ip.trim()).map_err(|e| ("Adresse IP", e))?;
         let prefix = parse_mask(&self.mask).map_err(|e| ("Masque", e))?;
-        let mask = u32::from(mask_of(prefix));
+        let mask = u32::from(netcfg::mask_of(prefix));
         let net = u32::from(ip) & mask;
         if prefix <= 30 && (u32::from(ip) == net || u32::from(ip) == net | !mask) {
             return Err(("Adresse IP", format!("{ip} est l'adresse du réseau ou de diffusion avec ce masque")));
@@ -76,11 +77,6 @@ impl CardForm {
         let dns = [optional(&self.dns1, "DNS préféré")?, optional(&self.dns2, "DNS auxiliaire")?];
         Ok(Ipv4Cfg::Static { ip, prefix, gateway, dns: dns.into_iter().flatten().collect() })
     }
-}
-
-/// 24 → 255.255.255.0
-fn mask_of(prefix: u8) -> Ipv4Addr {
-    Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0))
 }
 
 /// « 255.255.255.0 », « /24 » ou « 24 » → 24.
@@ -190,7 +186,9 @@ impl NetScanApp {
     }
 
     fn card_form(&mut self, ui: &mut Ui, p: &'static Palette, a: &Adapter) {
-        let busy = self.job.is_some() || self.temp_ip.is_some();
+        // Pas de modification pendant un scan avec IP temporaire ou pendant que la carte sert en DHCP.
+        let serving = self.dhcp.is_some() && self.dhcp_card == Some(a.index);
+        let busy = self.job.is_some() || self.temp_ip.is_some() || serving;
         let bad = self.form.changes(&self.form_base).err().map(|e| e.0);
         let width = ui.available_width();
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -271,11 +269,12 @@ fn adapter_card(ui: &mut Ui, p: &Palette, a: &Adapter, selected: bool) -> egui::
 }
 
 /// Libellé et champ de saisie d'une adresse (bordure rouge si `bad` désigne ce champ).
-fn form_field(ui: &mut Ui, p: &Palette, label: &str, text: &mut String, hint: &str, width: f32, bad: Option<&str>) {
+pub(super) fn form_field(ui: &mut Ui, p: &Palette, label: &str, text: &mut String, hint: &str, width: f32, bad: Option<&str>) {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         w::field_label(ui, p, label);
-        w::input(
+        let len = text.chars().count();
+        let out = w::input(
             ui,
             p,
             Input {
@@ -291,6 +290,17 @@ fn form_field(ui: &mut Ui, p: &Palette, label: &str, text: &mut String, hint: &s
                 highlight: false,
             },
         );
+        // Champ atteint au clavier (Tab, Maj+Tab) : tout est sélectionné, curseur à la fin, pour
+        // retaper l'adresse directement. Au clic, le curseur va là où l'on clique.
+        let id = out.response.id;
+        let by_mouse = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        if out.response.gained_focus() && !by_mouse {
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+                state.store(ui.ctx(), id);
+                ui.ctx().request_repaint();
+            }
+        }
     });
 }
 
@@ -311,7 +321,7 @@ mod tests {
         assert!(parse_mask("255.0.255.0").is_err());
         assert!(parse_mask("33").is_err());
         assert!(parse_mask("").is_err());
-        assert_eq!(mask_of(24), Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(netcfg::mask_of(24), Ipv4Addr::new(255, 255, 255, 0));
     }
 
     #[test]

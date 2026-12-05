@@ -4,12 +4,14 @@
 mod app;
 #[cfg(debug_assertions)]
 mod demo;
+mod dhcp;
 mod history;
 mod icon;
 mod icons;
 mod netcfg;
 mod scanner;
 mod theme;
+mod tools;
 mod widgets;
 mod win;
 
@@ -20,9 +22,12 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let mut cli_range = None;
     let mut autostart = false;
+    let mut console = None;
     for arg in std::env::args().skip(1) {
         match arg.to_lowercase().as_str() {
             "--start" | "-s" | "/start" => autostart = true,
+            // Relancé en administrateur depuis une console intégrée.
+            "--cmd" | "--powershell" => console = Some(arg[2..].to_lowercase()),
             _ => cli_range = Some(arg),
         }
     }
@@ -42,6 +47,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "NetScan",
         options,
-        Box::new(move |cc| Ok(Box::new(app::NetScanApp::new(cc, cli_range, autostart)))),
+        Box::new(move |cc| Ok(Box::new(app::NetScanApp::new(cc, cli_range, autostart, console)))),
     )
 }

@@ -14,7 +14,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN, SOCKET_ADDRESS};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
 /// Une carte réseau et sa configuration actuelle.
 #[derive(Clone, Debug)]
@@ -152,26 +152,22 @@ pub fn configure(index: u32, ipv4: Option<&Ipv4Cfg>, ipv6: Option<bool>) -> Resu
 
 fn configure_script(index: u32, ipv4: Option<&Ipv4Cfg>, ipv6: Option<bool>) -> String {
     let mut cmds = Vec::new();
-    match ipv4 {
-        Some(Ipv4Cfg::Dhcp) => {
-            cmds.push(format!("N interface ipv4 set address name={index} source=dhcp"));
-            cmds.push(format!("N interface ipv4 set dnsservers name={index} source=dhcp"));
-        }
-        Some(Ipv4Cfg::Static { ip, prefix, gateway, dns }) => {
-            let gw = gateway.map_or("none".to_string(), |g| g.to_string());
-            cmds.push(format!("N interface ipv4 set address name={index} source=static address={ip}/{prefix} gateway={gw}"));
-            if dns.is_empty() {
-                cmds.push(format!("N interface ipv4 set dnsservers name={index} source=static address=none"));
+    if let Some(v4) = ipv4 {
+        let (address, dns) = match v4 {
+            Ipv4Cfg::Dhcp => ("source=dhcp".to_string(), &[][..]),
+            Ipv4Cfg::Static { ip, prefix, gateway, dns } => {
+                let gw = gateway.map_or("none".to_string(), |g| g.to_string());
+                (format!("source=static address={ip}/{prefix} gateway={gw}"), &dns[..])
             }
-            for (k, d) in dns.iter().enumerate() {
-                cmds.push(if k == 0 {
-                    format!("N interface ipv4 set dnsservers name={index} source=static address={d} register=primary validate=no")
-                } else {
-                    format!("N interface ipv4 add dnsservers name={index} address={d} index={} validate=no", k + 1)
-                });
-            }
-        }
-        None => {}
+        };
+        cmds.push(format!("N interface ipv4 set address name={index} {address}"));
+        // Liste vide : DNS donnés par le DHCP (aucun en IP fixe).
+        cmds.push(if dns.is_empty() {
+            format!("Set-DnsClientServerAddress -InterfaceIndex {index} -ResetServerAddresses")
+        } else {
+            let list: Vec<String> = dns.iter().map(|d| format!("'{d}'")).collect();
+            format!("Set-DnsClientServerAddress -InterfaceIndex {index} -ServerAddresses {}", list.join(","))
+        });
     }
     if let Some(on) = ipv6 {
         cmds.push(format!("Get-NetAdapter -InterfaceIndex {index} | Set-NetAdapterBinding -ComponentID ms_tcpip6 -Enabled ${on}"));
@@ -210,32 +206,65 @@ pub fn add_temp_address(a: &Adapter, ip: Ipv4Addr, prefix: u8, flag: &Path) -> R
     // Sans ce réglage, Windows refuse une adresse fixe sur une carte en DHCP. Rien n'est
     // enregistré (store=active) et il est remis à la fin.
     let coexistence = |on| format!("N interface ipv4 set interface interface={i} dhcpstaticipcoexistence={on} store=active");
-    let mut cmds = Vec::new();
+    let mut setup = Vec::new();
+    let mut cleanup = vec![format!("N interface ipv4 delete address name={i} address={ip} store=active")];
     if a.dhcp {
-        cmds.push(coexistence("enabled"));
+        setup.push(coexistence("enabled"));
+        cleanup.push(coexistence("disabled"));
     }
-    cmds.push(format!("N interface ipv4 add address name={i} address={ip}/{prefix} store=active"));
-    cmds.push(format!(
-        "while ((Test-Path -LiteralPath {}) -and (Get-Process -Id {} -ErrorAction SilentlyContinue)) {{ Start-Sleep -Milliseconds 300 }}",
-        ps_quote(flag),
-        std::process::id()
-    ));
-    cmds.push(format!("N interface ipv4 delete address name={i} address={ip} store=active"));
-    if a.dhcp {
-        cmds.push(coexistence("disabled"));
-    }
-
-    let script = Elevated::start(&cmds.join("; "))?;
+    setup.push(format!("N interface ipv4 add address name={i} address={ip}/{prefix} store=active"));
+    hold(&setup, &cleanup, flag)?;
+    // Windows vérifie d'abord qu'aucun appareil n'utilise déjà l'adresse.
     for _ in 0..60 {
-        if let Some(r) = script.wait(150) {
-            r?;
-            break;
-        }
         if present() {
             return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(150));
     }
     Err(format!("l'adresse {ip} n'a pas pu être activée : elle est peut-être déjà utilisée sur ce réseau"))
+}
+
+/// Ouvre le port du serveur DHCP de NetScan (UDP 67 entrant) dans le pare-feu Windows, jusqu'à
+/// ce que le fichier `flag` disparaisse ou que NetScan se ferme.
+pub fn allow_dhcp(flag: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let remove = "Remove-NetFirewallRule -DisplayName 'NetScan - serveur DHCP' -ErrorAction SilentlyContinue".to_string();
+    let add = format!(
+        "New-NetFirewallRule -DisplayName 'NetScan - serveur DHCP' -Direction Inbound -Protocol UDP -LocalPort 67 -Program {} -Action Allow -Profile Any | Out-Null",
+        ps_quote(&exe)
+    );
+    hold(&[remove.clone(), add], &[remove], flag)
+}
+
+/// Exécute `setup` en administrateur et rend la main dès que c'est fait ; le même script
+/// exécute ensuite `cleanup` quand le fichier `flag` disparaît ou que NetScan se ferme.
+fn hold(setup: &[String], cleanup: &[String], flag: &Path) -> Result<(), String> {
+    let ready = temp_file("ready");
+    // Chaque commande de nettoyage s'exécute même si la précédente échoue ; une mise en place
+    // interrompue est défaite de la même façon avant de signaler l'erreur.
+    let cleanup = cleanup.iter().map(|c| format!("try {{ {c} }} catch {{}}")).collect::<Vec<_>>().join("; ");
+    let script = Elevated::start(&format!(
+        "try {{ {} }} catch {{ $e = $_; {cleanup}; throw $e }}; Set-Content -LiteralPath {} -Value ok; \
+         while ((Test-Path -LiteralPath {}) -and (Get-Process -Id {} -ErrorAction SilentlyContinue)) {{ Start-Sleep -Milliseconds 300 }}; {cleanup}",
+        setup.join("; "),
+        ps_quote(&ready),
+        ps_quote(flag),
+        std::process::id(),
+    ))?;
+    loop {
+        if std::fs::remove_file(&ready).is_ok() {
+            return Ok(());
+        }
+        if let Some(r) = script.wait(100) {
+            r?;
+            return Err("le script administrateur s'est arrêté trop tôt".into());
+        }
+    }
+}
+
+/// 24 → 255.255.255.0
+pub fn mask_of(prefix: u8) -> Ipv4Addr {
+    Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0))
 }
 
 /// Fichier temporaire propre à ce lancement de NetScan.
@@ -254,6 +283,38 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Lance `file` en administrateur, après confirmation dans la fenêtre Windows ; renvoie le processus.
+fn runas(file: &str, params: &str, show: i32) -> Result<HANDLE, String> {
+    let (verb, file, params) = (wide("runas"), wide(file), wide(params));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = show;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(1223) => "autorisation refusée dans la fenêtre Windows".into(), // ERROR_CANCELLED
+            _ => format!("lancement impossible ({e})"),
+        });
+    }
+    Ok(info.hProcess)
+}
+
+/// Ouvre `file` en administrateur, dans sa propre fenêtre (CMD, ou NetScan relancé).
+pub fn run_as_admin(file: &str, params: &str) -> Result<(), String> {
+    let process = runas(file, params, 1)?; // SW_SHOWNORMAL
+    unsafe { CloseHandle(process) };
+    Ok(())
+}
+
+/// NetScan tourne-t-il en administrateur ?
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
 /// Script PowerShell lancé en administrateur. `N …` y exécute `netsh …` et s'arrête à la
 /// première erreur, dont le message est recopié dans un fichier pour l'afficher.
 struct Elevated {
@@ -265,29 +326,12 @@ impl Elevated {
     fn start(body: &str) -> Result<Self, String> {
         let err = temp_file("err");
         let script = format!(
-            "$ErrorActionPreference='Stop'; function N {{ $o = netsh @args | Out-String; if ($LASTEXITCODE) {{ throw $o.Trim() }} }}; \
+            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; function N {{ $o = netsh @args | Out-String; if ($LASTEXITCODE) {{ throw $o.Trim() }} }}; \
              try {{ {body} }} catch {{ Set-Content -LiteralPath {} -Value $_.Exception.Message -Encoding UTF8; exit 1 }}",
             ps_quote(&err)
         );
-        let params = wide(&format!(
-            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"{script}\""
-        ));
-        let (verb, file) = (wide("runas"), wide("powershell.exe"));
-        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = verb.as_ptr();
-        info.lpFile = file.as_ptr();
-        info.lpParameters = params.as_ptr();
-        info.nShow = 0; // SW_HIDE
-        if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
-            let e = std::io::Error::last_os_error();
-            return Err(match e.raw_os_error() {
-                Some(1223) => "autorisation refusée dans la fenêtre Windows".into(), // ERROR_CANCELLED
-                _ => format!("lancement impossible ({e})"),
-            });
-        }
-        Ok(Self { process: info.hProcess, err })
+        let params = format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"{script}\"");
+        Ok(Self { process: runas("powershell.exe", &params, 0)?, err }) // SW_HIDE
     }
 
     /// Résultat du script s'il s'est terminé dans les `ms` millisecondes, sinon `None`.
@@ -302,7 +346,7 @@ impl Elevated {
         }
         let msg = std::fs::read_to_string(&self.err).unwrap_or_default();
         let _ = std::fs::remove_file(&self.err);
-        let msg = msg.trim_start_matches('\u{feff}').trim();
+        let msg = msg.trim_start_matches('\u{feff}').trim().trim_end_matches('.');
         Some(Err(if msg.is_empty() { format!("la commande a échoué (code {code})") } else { msg.to_string() }))
     }
 }
@@ -337,13 +381,12 @@ mod tests {
         assert_eq!(
             configure_script(8, Some(&s), Some(false)),
             "N interface ipv4 set address name=8 source=static address=192.168.1.50/24 gateway=none; \
-             N interface ipv4 set dnsservers name=8 source=static address=1.1.1.1 register=primary validate=no; \
-             N interface ipv4 add dnsservers name=8 address=8.8.8.8 index=2 validate=no; \
+             Set-DnsClientServerAddress -InterfaceIndex 8 -ServerAddresses '1.1.1.1','8.8.8.8'; \
              Get-NetAdapter -InterfaceIndex 8 | Set-NetAdapterBinding -ComponentID ms_tcpip6 -Enabled $false"
         );
         assert_eq!(
             configure_script(3, Some(&Ipv4Cfg::Dhcp), None),
-            "N interface ipv4 set address name=3 source=dhcp; N interface ipv4 set dnsservers name=3 source=dhcp"
+            "N interface ipv4 set address name=3 source=dhcp; Set-DnsClientServerAddress -InterfaceIndex 3 -ResetServerAddresses"
         );
     }
 

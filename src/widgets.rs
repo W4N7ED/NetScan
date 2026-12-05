@@ -146,7 +146,9 @@ impl<'a> Button<'a> {
         let text_w = text_g.as_ref().map_or(0.0, |g| g.size().x);
         let content_w = icon_w + gap + text_w;
         let pad = 10.0;
-        let w = if self.size.x > 0.0 { self.size.x } else { content_w + 2.0 * pad };
+        // Place de la touche affichée à droite (« F5 », « Échap ») et de sa marge.
+        let kbd_space = kbd_g.as_ref().map_or(0.0, |g| g.size().x + 20.0);
+        let w = if self.size.x > 0.0 { self.size.x } else { content_w + 2.0 * pad + kbd_space };
 
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(vec2(w, self.size.y), sense);
@@ -163,7 +165,15 @@ impl<'a> Button<'a> {
                 stroke(1.0, line),
             );
             let cy = rect.center().y;
-            let mut x = if self.align_left { rect.left() + pad } else { (rect.center().x - content_w / 2.0).round() };
+            // Centré, mais jamais sous la touche.
+            let centered = (rect.center().x - content_w / 2.0).round();
+            let mut x = if self.align_left {
+                rect.left() + pad
+            } else if kbd_g.is_some() {
+                centered.min(rect.right() - kbd_space - pad - content_w)
+            } else {
+                centered
+            };
             if let Some(ic) = self.icon {
                 icons::paint(ui, ic, icon_rect(x, cy, icon_w), fg);
                 x += icon_w + gap;
