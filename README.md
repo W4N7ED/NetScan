@@ -20,14 +20,15 @@ Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun r
 | **Suivi entre deux scans** | le dernier scan est rechargé au lancement ; au scan suivant, les appareils **nouveaux** et **disparus** sont signalés (taper `nouveau` ou `disparu` dans le filtre pour les isoler) |
 | **Ports** | liste libre (`22,80,8000-8100`) + préréglages (Web, Windows/AD, Bases de données, 1-1024…) + **groupes personnels** : une liste saisie s'enregistre sous un nom (« Enregistrer la liste comme groupe… » dans le menu des préréglages), se retrouve dans ce menu et s'y supprime |
 | **Tableau** | résultats en direct, tri par colonne (clic sur l'en-tête), colonnes déplaçables (glisser l'en-tête ; clic droit pour rétablir l'ordre), filtre texte (IP, nom, MAC, fabricant, port, service), affichage des inactifs |
-| **Outils** | onglet dédié, résultat en direct dans l'app : ping continu, traceroute, pathping, résolution DNS (nslookup), test de port TCP (`hôte:port`), table ARP, configuration IP (`ipconfig /all`), table de routage, connexions (`netstat`). La cible accepte aussi des options (`-n 4 192.168.1.1`) ; Échap arrête l'outil, « Copier » reprend le résultat |
+| **Outils** | onglet dédié, résultat en direct dans l'app : ping continu, traceroute, pathping, résolution DNS (nslookup), test de port TCP (`hôte:port`), table ARP, configuration IP (`ipconfig /all`), table de routage, connexions (`netstat`). La cible accepte aussi des options (`-n 4 192.168.1.1`) ; Échap arrête l'outil, « Copier » reprend le résultat. Chaque outil continue quand on passe à un autre (pastille verte dans la liste) |
+| **Fichier hosts** | dans l'onglet Outils : édition du fichier hosts de Windows, enregistrement en administrateur (une confirmation Windows), cache DNS vidé ensuite ; « Bloc-notes (admin) » pour un fichier trop gros |
 | **Consoles** | invite de commandes (cmd) et PowerShell dans l'onglet Outils : on tape une commande, le résultat s'affiche dans l'app (Échap arrête la console et la commande en cours, y compris un `ping -t` ; la commande suivante en rouvre une). « Relancer NetScan en admin » les passe en administrateur (une confirmation Windows ; NetScan rouvre directement sur la même console). Boutons « Nouvelle fenêtre » / « Nouvelle fenêtre (admin) » pour une vraie fenêtre, nécessaire aux programmes qui demandent une saisie (mot de passe…) |
 | **Actions** (clic droit ou panneau de détails) | ouvrir http/https, RDP, partages SMB, SSH, ping continu et traceroute (dans l'onglet Outils), Wake-on-LAN, rescanner un seul hôte, copier IP/nom/MAC |
 | **Export** | CSV (séparateur `;`, compatible Excel, colonnes du script PowerShell + `Detection` et `Vendor`) ou copie collable dans Excel |
 | **Clavier** | Tab dans les formulaires d'adresses (Cartes réseau, Serveur DHCP) : tout le champ est sélectionné, curseur à la fin · F5 lancer · Entrée (dans Plage IP / Ports) lancer · Échap arrêter, fermer le menu ou désélectionner · ↑/↓ changer d'hôte · Ctrl+C copier l'IP · Ctrl+Maj+C copier la ligne |
 | **Confort** | thème clair/sombre (celui de Windows au premier lancement), réglages mémorisés, fenêtre sans barre de titre qui retrouve sa taille, sa position et son état agrandi |
 
-Les réglages et le dernier scan sont enregistrés dans `%APPDATA%\NetScan\data` (`app.ron`, `last_scan.tsv`).
+Les réglages et le dernier scan sont enregistrés dans `%APPDATA%\NetScan\data` (`app.ron`, `last_scan.tsv`). Le bouton corbeille en haut de la barre latérale (« Effacer les données de NetScan et quitter ») supprime ce dossier et les fichiers temporaires de NetScan, puis ferme l'application.
 
 Interface : design « NetScan · egui » réalisé avec Claude Design (tokens de couleurs, typographie Segoe UI / Consolas, icônes Lucide).
 
@@ -70,10 +71,10 @@ haut-gauche de la fenêtre ; la première ligne du tableau est centrée sur y = 
 - `src/app.rs` — fenêtre principale : onglets, panneau de paramètres, statistiques, tableau, détails, menu contextuel, barre d'état, boutons de fenêtre
 - `src/app/cards.rs` — page « Cartes réseau » : liste des cartes, formulaire IP fixe / DHCP / IPv6
 - `src/app/dhcp_page.rs` — page « Serveur DHCP » : carte, plage, options, appareils servis
-- `src/app/tools_page.rs` — page « Outils » : liste des outils, cible, résultat en direct
+- `src/app/tools_page.rs` — page « Outils » : consoles, fichier hosts, outils (un état par outil), résultat en direct
 - `src/tools.rs` — outils de diagnostic : commandes de Windows lancées sans console (sortie OEM décodée), test de port TCP
 - `src/dhcp.rs` — serveur DHCP (propositions, baux, refus, adresses rendues)
-- `src/netcfg.rs` — lecture des cartes (`GetAdaptersAddresses`), modifications via `netsh` en administrateur (confirmation Windows), IP temporaire, port DHCP du pare-feu
+- `src/netcfg.rs` — lecture des cartes (`GetAdaptersAddresses`), modifications via `netsh` en administrateur (confirmation Windows), IP temporaire, port DHCP du pare-feu, fichier hosts
 - `src/history.rs` — dernier scan enregistré sur disque, comparaison nouveaux / disparus
 - `src/win.rs` — thème de Windows, présence d'un écran (restauration de la fenêtre)
 - `src/widgets.rs` — composants du design (boutons, champs, interrupteurs, curseurs, badges, éléments de menu, logo)

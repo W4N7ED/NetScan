@@ -2127,6 +2127,7 @@ dependencies = [
 name = "netscan"
 version = "2.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "dns-lookup",
  "eframe",

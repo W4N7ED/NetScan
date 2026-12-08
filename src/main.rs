@@ -44,9 +44,18 @@ fn main() -> eframe::Result<()> {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "NetScan",
         options,
         Box::new(move |cc| Ok(Box::new(app::NetScanApp::new(cc, cli_range, autostart, console)))),
-    )
+    );
+    // « Effacer et quitter » : après la fermeture, eframe a déjà écrit les réglages, ils partent avec le reste.
+    if app::WIPE.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(dir) = eframe::storage_dir("NetScan") {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = dir.parent().map(std::fs::remove_dir); // %APPDATA%\NetScan, s'il est vide
+        }
+        netcfg::remove_temp_files();
+    }
+    result
 }

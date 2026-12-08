@@ -25,11 +25,14 @@ use cards::CardForm;
 use dhcp_page::DhcpForm;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const SHORTCUTS: &str = "F5 Lancer · Échap Arrêter / désélectionner · Clic droit : actions";
 const DETAILS_W: f32 = 316.0;
+/// « Effacer les données et quitter » demandé : `main` efface tout une fois la fenêtre fermée.
+pub static WIPE: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Réglages mémorisés
@@ -118,6 +121,8 @@ enum Job {
     Dhcp { cfg: dhcp::Config, flag: PathBuf },
     /// Programme ouvert en administrateur ; `true` : NetScan relancé, cette fenêtre se ferme.
     Admin(bool),
+    /// Fichier hosts enregistré en administrateur.
+    Hosts,
 }
 
 /// Modification lancée : nature, texte d'attente, résultat.
@@ -333,13 +338,14 @@ pub struct NetScanApp {
     dhcp_other: Option<Ipv4Addr>,
     /// Nom du groupe de ports en cours d'enregistrement (formulaire ouvert).
     group_name: Option<String>,
-    /// Page « Outils » : outil choisi, cible, outil en cours, lignes affichées.
+    /// Page « Outils » : élément choisi, et l'état de chaque outil et console (ils continuent
+    /// quand on passe à un autre).
     tool: usize,
-    tool_target: String,
-    tool_run: Option<tools::Run>,
-    tool_out: Vec<String>,
-    /// Ligne tapée dans l'invite de commandes.
-    console_input: String,
+    tools: Vec<tools_page::ToolState>,
+    /// Fichier hosts tel qu'édité, et tel que lu sur le disque (`None` : pas encore lu, ou
+    /// illisible ; l'éditeur est alors bloqué, pour ne pas écraser le fichier).
+    hosts: String,
+    hosts_disk: Option<String>,
     /// NetScan tourne en administrateur.
     admin: bool,
     /// Pour rafraîchir l'affichage depuis les fils des outils.
@@ -433,10 +439,9 @@ impl NetScanApp {
             dhcp_other: None,
             group_name: None,
             tool: console.map_or(0, |i| tools::TOOLS.len() + i),
-            tool_target: String::new(),
-            tool_run: None,
-            tool_out: Vec::new(),
-            console_input: String::new(),
+            tools: std::iter::repeat_with(Default::default).take(tools_page::HOSTS).collect(),
+            hosts: String::new(),
+            hosts_disk: None,
             admin: netcfg::is_admin(),
             ctx: cc.egui_ctx.clone(),
             want_admin: None,
@@ -923,6 +928,11 @@ impl NetScanApp {
                     }
                 }
             }
+            (Job::Hosts, Ok(())) => {
+                self.load_hosts();
+                self.message = Some((MsgKind::Ok, "Fichier hosts enregistré, cache DNS vidé.".into()));
+            }
+            (Job::Hosts, Err(e)) => self.message = Some((MsgKind::Err, format!("Fichier hosts non enregistré : {e}."))),
             (Job::Admin(relaunch), res) => match res {
                 Ok(()) if relaunch => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Ok(()) => {}
@@ -1069,7 +1079,7 @@ impl NetScanApp {
             Act::Tool(i, ip) => {
                 self.page = Page::Tools;
                 self.tool = i;
-                self.tool_target = ip.to_string();
+                self.tools[i].target = ip.to_string();
                 self.run_tool();
             }
             Act::Rescan(ip) => self.start_rescan(ctx, ip),
@@ -1150,7 +1160,7 @@ impl NetScanApp {
             self.want_start = true;
         }
         if esc {
-            if self.page == Page::Tools && self.tool_run.is_some() {
+            if self.page == Page::Tools && self.tools.get(self.tool).is_some_and(|t| t.run.is_some()) {
                 self.stop_tool();
             } else if self.scan.is_some() {
                 self.stop_scan();
@@ -1266,6 +1276,21 @@ impl NetScanApp {
                 if r.on_hover_text(tip).clicked() {
                     self.toggle_theme = true;
                 }
+                let r = Button::new(Kind::Secondary, "").icon(&icons::TRASH).icon_size(16.0).size(32.0, 32.0).enabled(self.job.is_none()).show(ui, p);
+                let r = r.on_hover_text("Effacer les données de NetScan et quitter");
+                let popup = ui.make_persistent_id("wipe_popup");
+                if r.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup));
+                }
+                egui::popup::popup_below_widget(ui, popup, &r, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                    ui.set_width(250.0);
+                    w::label(ui, "Supprimer les réglages, les groupes de ports et le dernier scan enregistrés par NetScan, puis fermer l'application ?", regular(12.5), p.text);
+                    ui.add_space(8.0);
+                    if Button::new(Kind::Danger, "Effacer et quitter").icon(&icons::TRASH).size(250.0, 32.0).show(ui, p).clicked() {
+                        WIPE.store(true, Ordering::Relaxed);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
             });
         });
     }
@@ -2128,7 +2153,7 @@ impl eframe::App for NetScanApp {
         self.poll_scan();
         self.poll_job(ctx);
         self.poll_dhcp();
-        self.poll_tool();
+        self.poll_tools();
         if self.nets_at.elapsed() >= Duration::from_secs(2) {
             self.refresh_nets();
         }

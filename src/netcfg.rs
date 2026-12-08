@@ -145,9 +145,33 @@ fn wide_str(p: *const u16) -> String {
 
 /// Applique une nouvelle configuration à la carte `index` (attend la fin des commandes).
 pub fn configure(index: u32, ipv4: Option<&Ipv4Cfg>, ipv6: Option<bool>) -> Result<(), String> {
-    Elevated::start(&configure_script(index, ipv4, ipv6))?
-        .wait(u32::MAX)
-        .unwrap_or_else(|| Err("attente des commandes impossible".into()))
+    run_elevated(&configure_script(index, ipv4, ipv6))
+}
+
+/// Fichier hosts de Windows.
+pub fn hosts_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join(r"System32\drivers\etc\hosts")
+}
+
+/// Enregistre le fichier hosts en administrateur, puis vide le cache DNS pour que les noms
+/// modifiés servent tout de suite.
+pub fn write_hosts(text: &str) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    // Le contenu passe dans la ligne de commande, limitée à 32 767 caractères.
+    let data = STANDARD.encode(text);
+    if data.len() > 30_000 {
+        return Err("fichier trop gros pour être enregistré d'ici : ouvrez-le dans le Bloc-notes (admin)".into());
+    }
+    run_elevated(&format!(
+        "[IO.File]::WriteAllBytes({}, [Convert]::FromBase64String('{data}')); Clear-DnsClientCache",
+        ps_quote(&hosts_path())
+    ))
+}
+
+/// Exécute des commandes en administrateur et attend leur fin.
+fn run_elevated(body: &str) -> Result<(), String> {
+    Elevated::start(body)?.wait(u32::MAX).unwrap_or_else(|| Err("attente des commandes impossible".into()))
 }
 
 fn configure_script(index: u32, ipv4: Option<&Ipv4Cfg>, ipv6: Option<bool>) -> String {
@@ -272,6 +296,17 @@ pub fn temp_file(ext: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("netscan-{}-{n}.{ext}", std::process::id()))
+}
+
+/// Supprime les fichiers temporaires de NetScan, ceux des lancements précédents compris.
+pub fn remove_temp_files() {
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("netscan-") && [".flag", ".ready", ".err"].iter().any(|e| name.ends_with(e)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Chemin entre apostrophes pour PowerShell.
