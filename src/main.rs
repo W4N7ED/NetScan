@@ -57,5 +57,13 @@ fn main() -> eframe::Result<()> {
         }
         netcfg::remove_temp_files();
     }
+    // Pas de console en version release : sans cette fenêtre, l'échec serait muet.
+    if let Err(e) = &result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("NetScan")
+            .set_description(format!("NetScan n'a pas pu démarrer.\n\n{e}"))
+            .show();
+    }
     result
 }

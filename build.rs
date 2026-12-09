@@ -53,6 +53,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    static_vcruntime::metabuild();
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ico = out.join("netscan.ico");
     std::fs::write(&ico, make_ico(&[16, 24, 32, 48, 64, 256])).unwrap();

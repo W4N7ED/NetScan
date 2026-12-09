@@ -1,6 +1,6 @@
 [package]
 name = "netscan"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 description = "Scanner réseau IP avec interface graphique (ping, ARP, DNS/NetBIOS, ports TCP)"
 
@@ -9,7 +9,11 @@ name = "NetScan"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.29", features = ["persistence"] }
+# Rendu wgpu plutôt qu'OpenGL : sans carte graphique (Windows Server, VM), Windows ne fournit
+# qu'OpenGL 1.1 et la fenêtre ne s'ouvre pas ; DirectX 12 se rabat sur la carte logicielle WARP.
+eframe = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"] }
+# Pas utilisé directement : ajoute DirectX 12, absent des moteurs que demande eframe.
+wgpu = { version = "22.1", default-features = false, features = ["dx12"] }
 egui_extras = { version = "0.29", features = ["svg"] }
 rfd = "0.15"
 dns-lookup = "2"
@@ -22,6 +26,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globali
 
 [build-dependencies]
 winresource = "0.1"
+# Runtime Visual C++ intégré à l'exe : vcruntime140.dll manque sur un Windows Server neuf.
+static_vcruntime = "2"
 
 [profile.release]
 opt-level = 3

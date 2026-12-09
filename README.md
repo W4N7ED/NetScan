@@ -1,6 +1,6 @@
 # NetScan — Scanner réseau IP (Rust)
 
-Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun runtime à installer, aucun droit administrateur requis pour scanner).
+Version graphique de `Scan-Network.ps1`, en un seul exécutable Windows (aucun runtime à installer, aucun droit administrateur requis pour scanner). Fonctionne aussi sans carte graphique (Windows Server, machine virtuelle) : l'affichage passe par DirectX 12 ou, à défaut, par la carte logicielle de Windows (WARP).
 
 ![NetScan : résultats d'un scan, avec les appareils nouveaux et disparus](docs/screenshot.png)
 
@@ -80,5 +80,5 @@ haut-gauche de la fenêtre ; la première ligne du tableau est centrée sur y = 
 - `src/widgets.rs` — composants du design (boutons, champs, interrupteurs, curseurs, badges, éléments de menu, logo)
 - `src/theme.rs` — tokens du design (palettes claire/sombre), polices, style egui
 - `src/icons.rs` — icônes Lucide en SVG, teintées à l'affichage
-- `src/icon.rs` + `build.rs` — logo dessiné par le code et intégré à l'exe
+- `src/icon.rs` + `build.rs` — logo dessiné par le code et intégré à l'exe, runtime Visual C++ intégré lui aussi (`static_vcruntime`)
 - `src/demo.rs` — rejeu de clics pour les tests (débogage uniquement)
