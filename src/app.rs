@@ -2443,8 +2443,11 @@ fn slider_block(ui: &mut Ui, p: &Palette, title: &str, suffix: &str, value: &mut
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, mono(12.0));
-            ui.spacing_mut().button_padding = vec2(5.0, 1.0);
-            ui.spacing_mut().interact_size = vec2(34.0, 20.0);
+            // Marges qui ramènent la zone de saisie à une ligne : même défaut d'egui que dans
+            // `w::input` (clic dans le bas du texte → curseur en fin de ligne).
+            let h = 20.0;
+            ui.spacing_mut().interact_size = vec2(34.0, h);
+            ui.spacing_mut().button_padding = vec2(5.0, (h - ui.text_style_height(&egui::TextStyle::Monospace)) / 2.0);
             ui.visuals_mut().override_text_color = Some(p.text);
             let field = egui::DragValue::new(value)
                 .range(range.clone())

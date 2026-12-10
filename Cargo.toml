@@ -1,6 +1,6 @@
 [package]
 name = "netscan"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2021"
 description = "Scanner réseau IP avec interface graphique (ping, ARP, DNS/NetBIOS, ports TCP)"
 

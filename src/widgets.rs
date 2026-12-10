@@ -227,18 +227,21 @@ pub fn input(ui: &mut Ui, p: &Palette, cfg: Input) -> InputOutput {
     let right = if show_clear { 34.0 } else if !enabled { 30.0 } else { 10.0 };
     let inner_w = (cfg.width - left - right).max(10.0);
     let font = if cfg.mono { mono(13.0) } else { regular(13.0) };
+    // Texte centré par une marge haute, pas par `vertical_align` : egui 0.29 place le curseur
+    // d'après le haut de la zone de texte, et un clic dans la moitié basse du texte
+    // l'envoyait en fin de ligne. Pas de marge basse : egui couperait le bas des lettres.
+    // Hauteur de ligne arrondie au pixel, comme egui la dessine.
+    let pad_y = (cfg.height - ui.painter().round_to_pixel(ui.fonts(|f| f.row_height(&font)))) / 2.0;
     let bg_idx = ui.painter().add(Shape::Noop);
 
     let te = TextEdit::singleline(cfg.text)
         .id(Id::new(cfg.id))
         .frame(false)
-        .margin(Margin::ZERO)
+        .margin(Margin { top: pad_y, ..Margin::ZERO })
         .font(font)
         .text_color(p.text)
         .hint_text(RichText::new(cfg.hint).font(regular(13.0)).color(p.text3))
-        .vertical_align(Align::Center)
-        .desired_width(inner_w)
-        .min_size(vec2(inner_w, cfg.height));
+        .desired_width(inner_w);
 
     let ir = ui.allocate_ui_with_layout(vec2(cfg.width, cfg.height), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_size(vec2(cfg.width, cfg.height));
@@ -511,5 +514,43 @@ pub fn paint_empty_logo(painter: &Painter, rect: Rect, p: &Palette) {
     for (i, (x, y)) in DOTS.iter().enumerate() {
         let color = if i == 8 { p.accent } else { p.idle.gamma_multiply(OPACITY[i]) };
         painter.circle_filled(rect.min + vec2(x * s, y * s), 2.2 * s, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{setup_fonts, LIGHT};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    /// Affiche un champ de 268 × 34 et renvoie son cadre.
+    fn frame(ctx: &egui::Context, text: &mut String, events: Vec<Event>) -> Rect {
+        let raw = RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+        let mut field = Rect::NOTHING;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                field = Rect::from_min_size(ui.cursor().min, vec2(268.0, 34.0));
+                let cfg = Input { text, id: "t", hint: "", width: 268.0, height: 34.0, mono: true, error: false, search: false, clearable: false, highlight: false };
+                input(ui, &LIGHT, cfg);
+            });
+        });
+        field
+    }
+
+    /// Clic dans la moitié basse du texte : le curseur va là où l'on clique, pas à la fin.
+    #[test]
+    fn click_places_cursor() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut text = "10.20.30.0/24".to_owned();
+        let field = frame(&ctx, &mut text, vec![]);
+        let w = ctx.fonts(|f| f.glyph_width(&mono(13.0), '0'));
+        // Après le 3e caractère (le texte commence 10 px après le bord), 5 px sous le milieu du champ.
+        let pos = pos2(field.left() + 10.0 + 3.0 * w, field.center().y + 5.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut text, vec![Event::PointerMoved(pos), button(true)]);
+        frame(&ctx, &mut text, vec![button(false)]);
+        let state = TextEdit::load_state(&ctx, Id::new("t")).unwrap();
+        assert_eq!(state.cursor.char_range().unwrap().primary.index, 3);
     }
 }
